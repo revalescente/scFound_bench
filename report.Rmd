@@ -1,0 +1,172 @@
+---
+title: "Single-cell QC benchmark"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    self_contained: true
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+library(data.table)
+library(ggplot2)
+library(knitr)
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE, fig.width = 11, fig.height = 5)
+
+RESULTS_DIR <- "results"
+files <- list.files(RESULTS_DIR, pattern = "^comparison[.]csv$", recursive = TRUE, full.names = TRUE)
+read_results <- function(filename) {
+    rbindlist(lapply(files, function(f) {
+        path <- file.path(dirname(f), filename)
+        if (!file.exists(path)) return(NULL)
+        meta <- fread(f, nrows = 1)
+        dt <- fread(path)
+        dt[, `:=`(sample = basename(dirname(dirname(f))),
+                  representation = meta$dataset, classifier = meta$classifier,
+                  run = basename(dirname(f)))]
+        dt
+    }), fill = TRUE)
+}
+metrics <- read_results("comparison.csv")
+resources <- read_results("resources.csv")
+memory <- read_results("memory.csv")
+tuning <- read_results("cv_results.csv")
+prep <- read_results("preprocessing_timings.csv")
+folds <- read_results("cv_best_folds.csv")
+cv_times <- read_results("cv_times.csv")
+keys <- c("sample", "representation", "classifier")
+ids <- c(keys, "run")
+expected <- CJ(sample = c("BE1", "cord_blood", "sc_mixology"),
+               representation = c("raw_log", "libsize", "scran", "scGPT", "geneformer"),
+               classifier = c("rf", "knn"))
+status <- copy(expected)
+status[, status := "Missing"]
+for (i in seq_len(nrow(status))) {
+    folder <- file.path(RESULTS_DIR, status$sample[i])
+    prefix <- paste(status$representation[i], status$classifier[i], sep = "_")
+    dirs <- list.dirs(folder, recursive = FALSE, full.names = TRUE)
+    dirs <- dirs[basename(dirs) == prefix | startsWith(basename(dirs), paste0(prefix, "_"))]
+    if (length(dirs)) status$status[i] <- "Incomplete"
+    if (any(file.exists(file.path(dirs, "comparison.csv")))) status$status[i] <- "Metrics available"
+}
+show_table <- function(x) {
+    if (nrow(x)) knitr::kable(x, digits = 4) else cat("No results available yet.")
+}
+if (nrow(metrics)) {
+    runs <- unique(metrics[, ..ids])
+    runs[, experiment := if (.N > 1L) run else paste(representation, classifier, sep = " / "), by = keys]
+    metrics <- merge(metrics, runs, by = ids)
+}
+```
+
+# Benchmark status
+
+**`r sum(status$status == "Metrics available")` / `r nrow(status)`** planned combinations have test metrics. Generated on `r Sys.time()`.
+
+```{r}
+show_table(dcast(status, representation + classifier ~ sample, value.var = "status"))
+```
+
+# Performance
+
+## AUPRC and AUROC
+
+```{r}
+if (nrow(metrics)) {
+    show_table(metrics[metric %in% c("classif.prauc", "classif.auc"),
+        .(sample, representation, classifier, run, metric, CV, CV_SD, Test)])
+}
+```
+
+```{r}
+if (nrow(metrics)) {
+    ggplot(metrics[metric %in% c("classif.prauc", "classif.auc")], aes(experiment, Test, fill = classifier)) +
+        geom_col() + facet_grid(metric ~ sample, scales = "free_x") +
+        labs(x = NULL, y = "Test score") + theme_bw() +
+        theme(axis.text.x = element_text(angle = 45, hjust = 1))
+}
+```
+
+## All metrics
+
+```{r results='asis', fig.height=5}
+if (nrow(metrics)) {
+    for (m in unique(metrics$metric)) {
+        cat("\n\n### ", m, "\n\n", sep = "")
+        d <- metrics[metric == m]
+        print(show_table(d[, .(sample, representation, classifier, run, CV, CV_SD, Test)]))
+        print(ggplot(d, aes(experiment, CV, colour = classifier)) +
+            geom_pointrange(aes(ymin = CV - CV_SD, ymax = CV + CV_SD)) +
+            geom_point(aes(y = Test), shape = 17, size = 3) +
+            facet_wrap(~sample, scales = "free_x") + theme_bw() +
+            labs(x = NULL, y = m, caption = "Circle: CV mean +/- SD; triangle: independent test") +
+            theme(axis.text.x = element_text(angle = 45, hjust = 1)))
+        cat("\n\n")
+    }
+}
+```
+
+# Best hyperparameters
+
+```{r}
+if (nrow(tuning)) {
+    best <- tuning[!is.na(classif.prauc), .SD[which.max(classif.prauc)], by = ids]
+    show_table(best)
+}
+```
+
+# Computational resources
+
+## Runtime by phase
+
+```{r}
+if (nrow(resources)) {
+    show_table(resources[, .(sample, representation, classifier, run, step, seconds)])
+}
+```
+
+```{r}
+if (nrow(resources)) {
+    ggplot(resources, aes(step, seconds, fill = classifier)) + geom_col() +
+        facet_wrap(~run, scales = "free_y") + theme_bw() +
+        labs(x = NULL, y = "Seconds") + theme(axis.text.x = element_text(angle = 45, hjust = 1))
+}
+```
+
+## Memory
+
+RSS is measured before and after each phase; it is not the peak combined memory of all workers. Object sizes must not be summed as total RAM.
+
+```{r}
+if (nrow(resources)) show_table(resources[, .(max_observed_RSS_GiB = max(rss_before_mib, rss_after_mib, na.rm = TRUE) / 1024), by = ids])
+```
+
+```{r}
+show_table(memory)
+```
+
+## Preprocessing
+
+```{r}
+if (nrow(prep)) show_table(prep[, .(calls = .N, mean_seconds = mean(seconds), sd_seconds = sd(seconds), max_observed_RSS_MiB = max(rss_before_mib, rss_after_mib)), by = c(ids, "phase", "step")])
+```
+
+## Cross-validation times
+
+```{r}
+show_table(cv_times)
+```
+
+# Detailed cross-validation results
+
+```{r}
+show_table(folds)
+```
+
+# Full tuning archive
+
+```{r}
+show_table(tuning)
+```
