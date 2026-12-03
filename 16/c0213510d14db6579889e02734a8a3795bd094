@@ -1,0 +1,62 @@
+notebooks/analysis/analysis_summary.csv
+  h_c24d027b38481a 1-25
+notebooks/analysis/be1/analysis_summary.csv
+  h_c24d027b38481a 1-25
+notebooks/analysis/be1/layer_matches_A_to_B.csv
+  h_c24d027b38481a 1-13
+notebooks/analysis/be1/layer_matches_B_to_A.csv
+  h_c24d027b38481a 1-13
+notebooks/analysis/be1/linear_probe_results.csv
+  h_c24d027b38481a 1-25
+notebooks/analysis/be1/object_disagreement.csv
+  h_c24d027b38481a 1-2001
+notebooks/analysis/cord_blood/analysis_summary.csv
+  h_c24d027b38481a 1-25
+notebooks/analysis/cord_blood/layer_matches_A_to_B.csv
+  h_c24d027b38481a 1-13
+notebooks/analysis/cord_blood/layer_matches_B_to_A.csv
+  h_c24d027b38481a 1-13
+notebooks/analysis/cord_blood/linear_probe_results.csv
+  h_c24d027b38481a 1-25
+notebooks/analysis/cord_blood/object_disagreement.csv
+  h_c24d027b38481a 1-2001
+notebooks/analysis/layer_matching.csv
+  h_c24d027b38481a 1-13
+notebooks/analysis/linear_probe_results.csv
+  h_c24d027b38481a 1-25
+notebooks/analysis/object_disagreement.csv
+  h_c24d027b38481a 1-2001
+notebooks/analysis/sc_mixology/analysis_summary.csv
+  h_c24d027b38481a 1-25
+notebooks/analysis/sc_mixology/layer_matches_A_to_B.csv
+  h_c24d027b38481a 1-13
+notebooks/analysis/sc_mixology/layer_matches_B_to_A.csv
+  h_c24d027b38481a 1-13
+notebooks/analysis/sc_mixology/linear_probe_results.csv
+  h_c24d027b38481a 1-25
+notebooks/analysis/sc_mixology/object_disagreement.csv
+  h_c24d027b38481a 1-2001
+notebooks/analysis_be1.ipynb
+  h_c24d027b38481a 1-2761
+notebooks/analysis_cord_blood.ipynb
+  h_c24d027b38481a 1-2783
+notebooks/analysis_sc_mixology.ipynb
+  h_c24d027b38481a 1-2761
+notebooks/checks.ipynb
+  h_c24d027b38481a 1-115
+notebooks/initial-code.ipynb
+  h_c24d027b38481a 1-1215
+notebooks/models-structure.ipynb
+  h_c24d027b38481a 6,26,29-40,66,74-77,106,161,168,208,231,247,267,283
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "16c0213510d14db6579889e02734a8a3795bd094",
+  "prompts": {},
+  "humans": {
+    "h_c24d027b38481a": {
+      "author": "Riccardo Ceccaroni <riccardo.ceccaroni.95@gmail.com>"
+    }
+  }
+}
