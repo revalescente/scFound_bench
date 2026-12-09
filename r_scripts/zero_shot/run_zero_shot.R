@@ -17,7 +17,7 @@ res_gf <- zero_shot_annotate(
   embed_name    = "GeneFormer",
   cell_type_key = "Sample",     # "celltype" per cordblood, "cell_line" per mixology
   train_col     = "is_train",
-  kappa         = 10,
+  kappa         = 7,
   metric        = "euclidean"   # = faiss IndexFlatL2 dei notebook
 )
 
@@ -30,7 +30,7 @@ cmp <- compare_embeddings(
   embeddings    = c("scGPT", "GeneFormer", "PCA"),
   cell_type_key = "Sample",
   train_col     = "is_train",
-  kappa         = 10,
+  kappa         = 7,
   BPPARAM       = BiocParallel::MulticoreParam(4)  # SnowParam(4) su Windows
 )
 
@@ -38,6 +38,6 @@ cmp$metrics          # tabella comparativa
 sce_be1 <- cmp$sce   # ora contiene pred_scGPT / conf_scGPT / pred_Geneformer ...
 
 ## --- sensibilita' a k ----------------------------------------------------
-sweep <- sweep_kappa(sce_be1, c("scGPT"),
+sweep <- sweep_kappa(sce_be1, c("GeneFormer"),
                      cell_type_key = "Sample", kappas = c(5, 10, 25, 50))
 sweep

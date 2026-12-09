@@ -1,0 +1,985 @@
+---
+title: "Classification of low_qc cells from 50-PC representations"
+subtitle: "BE1 · Random Forest and k-NN · 5-fold CV tuning + independent test set"
+author: "Valerio Reffo"
+date: today
+lang: en
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    code-fold: true
+    code-summary: "Code"
+    embed-resources: true
+    theme: cosmo
+    fig-width: 9
+    fig-height: 5
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(purrr)
+  library(ggplot2)
+  library(knitr)
+  library(pROC)
+  library(PRROC)
+  library(mlr3)
+  library(mlr3pipelines)
+  library(DT)
+})
+
+## Folder with the BE1 pipeline runs: results/<dataset>/<rep>_<clf>_<timestamp>
+RES_DIR <- "~/scFound_bench/r_scripts/predicts/results_mlr3_low_qc/BE1"
+
+## Also read the heavy .rds files (CV archive with predictions, final models)?
+## Needed for: fold composition, PC importance.
+LOAD_RDS <- TRUE
+N_GENES  <- 36753  # not saved by the pipeline
+
+REP_LEVELS <- c("raw_log", "libsize", "scran", "scGPT", "geneformer")
+REP_LABELS <- c("logcounts (raw)", "logcounts (libsize)", "logcounts (scran)",
+                "scGPT", "GeneFormer")
+CLF_LEVELS <- c("rf", "knn")
+CLF_LABELS <- c("RF", "kNN")
+lab_rep <- function(x) factor(x, levels = REP_LEVELS, labels = REP_LABELS)
+lab_clf <- function(x) factor(x, levels = CLF_LEVELS, labels = CLF_LABELS)
+
+MODEL_COLS <- c(RF = "#1f77b4", kNN = "#d62728")
+REP_COLS   <- setNames(c("#4C78A8", "#72B7B2", "#54A24B", "#F58518", "#B279A2"),
+                       REP_LABELS)
+
+MEASURES <- c(classif.auc = "AUROC", classif.prauc = "AUPRC",
+              classif.bacc = "Balanced accuracy", classif.mcc = "MCC",
+              classif.sensitivity = "Sensitivity", classif.specificity = "Specificity",
+              classif.precision = "Precision", classif.fbeta = "F1",
+              classif.acc = "Accuracy")
+lab_metric <- function(x) factor(MEASURES[x], levels = MEASURES)
+
+f3   <- function(x) formatC(x, format = "f", digits = 3)
+fint <- function(x) format(x, big.mark = ",")
+
+## Sortable tables (click a column header to sort; initial order = representation)
+dt_tab <- function(d, digits = 3, caption = NULL) {
+  d <- as.data.frame(d)
+  num <- names(d)[vapply(d, \(x) is.numeric(x) && any(x != round(x), na.rm = TRUE),
+                         logical(1))]
+  w <- DT::datatable(d, rownames = FALSE, caption = caption,
+                     options = list(dom = "t", paging = FALSE, ordering = TRUE,
+                                    scrollX = TRUE, order = list()))
+  if (length(num)) w <- DT::formatRound(w, num, digits)
+  w
+}
+## Rows of one model, without the Model column and all-NA columns
+for_model <- function(d, m) {
+  d |> filter(Model == m) |> select(-Model) |> select(where(\(x) !all(is.na(x))))
+}
+
+## Available runs ------------------------------------------------------------
+run_re <- paste0("^(", paste(REP_LEVELS, collapse = "|"),
+                 ")_(rf|knn)_[0-9]{8}_[0-9]{6}$")
+runs <- tibble(dir = list.dirs(RES_DIR, recursive = FALSE, full.names = TRUE)) |>
+  mutate(name = basename(dir)) |>
+  filter(grepl(run_re, name)) |>
+  mutate(representation = sub(run_re, "\\1", name),
+         classifier     = sub(run_re, "\\2", name)) |>
+  arrange(desc(name)) |>
+  distinct(representation, classifier, .keep_all = TRUE) |>
+  arrange(match(representation, REP_LEVELS), match(classifier, CLF_LEVELS))
+stopifnot(nrow(runs) > 0)
+
+## Read the CSVs of all runs ---------------------------------------------------
+read_runs <- function(file) {
+  pmap(runs, \(dir, representation, classifier, ...) {
+    p <- file.path(dir, file)
+    if (!file.exists(p)) return(NULL)
+    data.table::fread(p) |>
+      as_tibble() |>
+      select(-any_of(c("dataset", "classifier", "representation"))) |>
+      mutate(representation = representation, classifier = classifier, .before = 1)
+  }) |> list_rbind()
+}
+
+comparison <- read_runs("comparison.csv")              # CV (mean, sd) and Test
+cv_folds   <- read_runs("cv_best_folds.csv")           # per-fold metrics, best config
+cv_arch    <- read_runs("cv_results.csv")              # all grid configurations
+cv_times   <- read_runs("cv_times.csv")
+test_pred  <- read_runs("test_predictions.csv") |>
+  mutate(truth = factor(truth, levels = c("pass", "low")))
+resources  <- read_runs("resources.csv")
+prep_t     <- read_runs("preprocessing_timings.csv")
+mem        <- read_runs("memory.csv")
+
+configs <- pmap(runs, \(dir, representation, classifier, ...)
+  as_tibble(readRDS(file.path(dir, "config.rds")))) |> list_rbind()
+
+## Split and folds: check they are identical across runs ---------------------
+parts <- map(runs$dir, \(d) readRDS(file.path(d, "partitions.rds")))
+folds <- map(runs$dir, \(d) {
+  inst <- readRDS(file.path(d, "cv_folds.rds"))$instance
+  inst$fold[order(inst$row_id)]
+})
+same_split <- all(map_lgl(parts, \(p) identical(p$cells, parts[[1]]$cells)))
+same_folds <- all(map_lgl(folds, \(f) identical(f, folds[[1]])))
+
+n_train <- length(parts[[1]]$indices$train)
+n_test  <- length(parts[[1]]$indices$test)
+n_cells <- n_train + n_test
+
+test_one  <- test_pred |> filter(representation == runs$representation[1],
+                                 classifier == runs$classifier[1])
+prev_test <- mean(test_one$truth == "low")
+```
+
+```{r load-rds}
+#| eval: !expr LOAD_RDS
+#| cache: true
+## Out-of-fold predictions of the best configuration (tuning archive)
+oof <- pmap(runs, \(dir, representation, classifier, ...) {
+  arch <- readRDS(file.path(dir, "cv_results.rds"))
+  rr   <- arch$resample_result[[which.max(arch$classif.prauc)]]
+  out  <- imap(rr$predictions(), \(p, i)
+    as_tibble(data.table::as.data.table(p)) |> mutate(fold = i)) |>
+    list_rbind() |>
+    mutate(representation = representation, classifier = classifier, .before = 1)
+  rm(arch, rr); gc(verbose = FALSE)
+  out
+}) |> list_rbind()
+
+## PC importance in the final RF model
+get_imp <- function(fm) {
+  v <- tryCatch(fm$base_learner()$importance(), error = \(e) NULL)
+  if (is.null(v) || !length(v))
+    v <- fm$model$classif.ranger$model$variable.importance
+  v
+}
+imp <- runs |>
+  filter(classifier == "rf") |>
+  pmap(\(dir, representation, ...) {
+    fm <- readRDS(file.path(dir, "final_model.rds"))
+    v  <- get_imp(fm)
+    rm(fm); gc(verbose = FALSE)
+    tibble(representation, feature = names(v), importance = unname(v))
+  }) |> list_rbind()
+```
+
+```{r train-prev}
+if (!exists("oof")) oof <- NULL
+oof_one    <- if (!is.null(oof)) oof |> filter(representation == runs$representation[1],
+                                               classifier == runs$classifier[1])
+prev_train <- if (!is.null(oof_one)) mean(oof_one$truth == "low") else NA_real_
+```
+
+# Aim
+
+We want to understand **how well a low-quality cell (`low_qc`) can be
+recognised** from different representations of the same dataset, and whether
+foundation-model embeddings (scGPT, GeneFormer) carry more or less
+information about quality than classical logcount-based representations.
+
+To make the comparison fair, **all representations are reduced to their first
+50 principal components** and fed to the same two classifiers, with the same
+training/test split and the same CV folds.
+
+Compared with the previous analysis (CV only), this version:
+
+- selects hyperparameters with **5-fold CV on the training set only**,
+  optimising **AUPRC**;
+- evaluates the final model on an **independent test set**, never used for
+  preprocessing or tuning.
+
+::: {.callout-note icon=false}
+## Comment
+
+_[To be completed]_
+:::
+
+# Data
+
+- **Dataset:** BE1, `r fint(N_GENES)` genes × `r fint(n_cells)` cells with a
+  non-missing `low_qc` label.
+- **Label:** `low_qc` as defined in the project's QC pipeline. Positive class:
+  `low`.
+- **Split:** the one stored in the object (`sce$is_train`):
+  `r fint(n_train)` training cells (`r f3(100 * n_train / n_cells)`%) and
+  `r fint(n_test)` test cells.
+- **Consistency checks across the `r nrow(runs)` runs:** identical split:
+  **`r if (same_split) "yes" else "NO"`**; identical CV folds:
+  **`r if (same_folds) "yes" else "NO"`**.
+
+```{r class-balance}
+bind_rows(
+  if (!is.null(oof_one)) tibble(set = "Training", truth = oof_one$truth),
+  tibble(set = "Test", truth = test_one$truth)
+) |>
+  count(set, truth) |>
+  pivot_wider(names_from = truth, values_from = n) |>
+  mutate(total = pass + low,
+         `% low` = round(100 * low / total, 2),
+         set = factor(set, levels = c("Training", "Test"))) |>
+  arrange(set) |>
+  select(Set = set, pass, low, total, `% low`) |>
+  kable(caption = "Class balance in training and test sets.")
+```
+
+```{r fold-balance}
+#| eval: !expr LOAD_RDS
+oof_one |>
+  count(fold, truth) |>
+  pivot_wider(names_from = truth, values_from = n) |>
+  mutate(`% low` = round(100 * low / (low + pass), 2)) |>
+  kable(caption = "Composition of the CV folds on the training set. Folds are random, not stratified by class.")
+```
+
+::: {.callout-note icon=false}
+## Comment
+
+_[To be completed]_
+:::
+
+# Methods
+
+## Validation scheme
+
+```{mermaid}
+flowchart LR
+  A["BE1<br/>cells with low_qc"] --> B["Stored split<br/>(is_train)"]
+  B --> C["Training"]
+  B --> D["Independent<br/>test"]
+  C --> E["5-fold CV<br/>grid search"]
+  E --> F["In each fold:<br/>normalisation, HVG, PCA<br/>fitted on the 4 training folds"]
+  F --> G["Config with highest<br/>mean CV AUPRC"]
+  G --> H["Refit on the<br/>whole training set"]
+  H --> I["Test<br/>prediction"]
+  D --> I
+  I --> J["Test metrics"]
+```
+
+Preprocessing and classifier form a single pipeline (`mlr3pipelines`), so
+**everything estimated from the data is estimated only on the training cells
+of the current step**: on the 4 training folds within CV, and on the whole
+training set for the final model. Validation and test cells are only
+projected onto the estimated loadings and predicted.
+
+CV is used **only to select hyperparameters**: the CV metrics of the selected
+configuration are therefore optimistic (the same folds are used to choose
+it). The reference estimate is the one on the **test set**.
+
+## Representations
+
+For each of the five representations the first 50 PCs are computed
+(`scrapper::runPca`, centred and unscaled, `seed = 1`). Cells to be predicted
+are projected using the training centring and loadings.
+
+| Representation | PCA input | Fitted on training |
+|---|---|---|
+| logcounts (raw) | $\log_2(x + 1)$ on counts, no size factors | 2000 HVGs, PCA |
+| logcounts (libsize) | $\log_2(x/s + 1)$, $s$ = library size centred to mean 1 | 2000 HVGs, PCA |
+| logcounts (scran) | $\log_2(x/s + 1)$, $s$ = deconvolution size factors | 2000 HVGs, PCA |
+| scGPT | pre-trained cell embedding (zero-shot), all dimensions | PCA |
+| GeneFormer | pre-trained cell embedding (zero-shot), all dimensions | PCA |
+
+**Details:**
+
+- **HVGs:** the 2000 genes with the largest residual from the mean–variance
+  trend (`scrapper::modelGeneVariances` + `chooseHighlyVariableGenes`), on the
+  training set.
+- **Size factors:** for libsize and scran they are computed **on the set of
+  cells being processed** and centred to mean 1 within that set
+  (`scrapper::centerSizeFactors`). For scran: `scran::quickCluster` +
+  `scuttle::pooledSizeFactors`. At prediction time (validation fold, test) the
+  same procedure is repeated on the cells to be predicted only, without labels.
+- **FM embeddings:** computed cell by cell by frozen models; only the PCA is
+  fitted inside the pipeline.
+
+## Classifiers and tuning
+
+Both models output a probability $\hat p(\text{low})$ and are trained
+**without class weights**. The grid is searched exhaustively (`grid_search`)
+and the selected configuration is the one with the highest **mean AUPRC over
+the 5 folds**.
+
+**Random Forest** (`ranger`, probability forest, `r fint(unique(configs$rf_trees))` trees):
+
+- `mtry` $\in \{1, 2, 5, 10, 15\}$ (the default would be $\lfloor\sqrt{50}\rfloor = 7$)
+  × `min.node.size` $\in \{1, 5, 10, 25\}$ → 20 configurations;
+- final model: refit on the whole training set with the best configuration and
+  impurity-based variable importance.
+
+**k-NN** (`kknn`, Euclidean distance on the 50 PCs, no scaling):
+
+- `inv` kernel: votes weighted by inverse distance;
+- $k \in \{5, 10, 20\}$ → 3 configurations.
+
+## Metrics
+
+- **threshold-independent:** AUROC and AUPRC. The AUPRC of a random classifier
+  equals the prevalence (`r f3(prev_test)` in the test set);
+- **at threshold 0.5:** sensitivity, specificity, precision, F1, balanced
+  accuracy, MCC, accuracy.
+
+## Run configuration
+
+```{r tab-config}
+configs |>
+  mutate(Representation = lab_rep(dataset), Model = lab_clf(classifier)) |>
+  arrange(Representation, Model) |>
+  select(Representation, Model, `Grid configs` = n_configs,
+         Cores = n_cores, Workers = n_workers, `Threads/worker` = threads,
+         `Batch size` = batch_size) |>
+  kable(caption = "Execution parameters per run.")
+
+configs |>
+  summarise(across(c(seed, use_random, train_ratio, n_hvg, n_pc, n_folds, rf_trees),
+                   \(x) paste(unique(x), collapse = ", "))) |>
+  pivot_longer(everything(), names_to = "Parameter", values_to = "Value") |>
+  kable(caption = "Parameters shared by all runs.")
+```
+
+::: {.callout-note icon=false}
+## Comment
+
+_[To be completed]_
+:::
+
+# Results
+
+## Test-set performance
+
+```{r best}
+cmp <- comparison |>
+  mutate(Representation = lab_rep(representation),
+         Model = lab_clf(classifier),
+         Metric = lab_metric(metric))
+
+best_auprc <- comparison |> filter(metric == "classif.prauc") |>
+  slice_max(Test, n = 1, with_ties = FALSE)
+best_auroc <- comparison |> filter(metric == "classif.auc") |>
+  slice_max(Test, n = 1, with_ties = FALSE)
+```
+
+On the independent test set, the highest AUPRC is achieved by
+**`r lab_clf(best_auprc$classifier)` on `r lab_rep(best_auprc$representation)`**
+(AUPRC = `r f3(best_auprc$Test)`, versus `r f3(prev_test)` for a random
+classifier); the highest AUROC is achieved by
+**`r lab_clf(best_auroc$classifier)` on `r lab_rep(best_auroc$representation)`**
+(AUROC = `r f3(best_auroc$Test)`).
+
+```{r tab-test}
+tab_test <- cmp |>
+  select(Representation, Model, Metric, Test) |>
+  arrange(Metric) |>
+  pivot_wider(names_from = Metric, values_from = Test) |>
+  arrange(Representation)
+```
+
+::: {.panel-tabset}
+
+### RF {.unnumbered}
+
+```{r tab-test-rf}
+dt_tab(for_model(tab_test, "RF"), caption = "Test-set metrics (threshold 0.5 for threshold-dependent metrics), Random Forest.")
+```
+
+### kNN {.unnumbered}
+
+```{r tab-test-knn}
+dt_tab(for_model(tab_test, "kNN"), caption = "Test-set metrics (threshold 0.5 for threshold-dependent metrics), k-NN.")
+```
+
+:::
+
+::: {.callout-note icon=false}
+## Comment
+
+_[To be completed]_
+:::
+
+## CV performance (selected configuration)
+
+```{r tab-cv}
+tab_cv <- cmp |>
+  select(Representation, Model, Metric, mean = CV, sd = CV_SD) |>
+  pivot_longer(c(mean, sd), names_to = "stat") |>
+  arrange(Metric, stat) |>
+  mutate(col = ifelse(stat == "mean", as.character(Metric), paste(Metric, "sd"))) |>
+  select(-Metric, -stat) |>
+  pivot_wider(names_from = col, values_from = value) |>
+  arrange(Representation)
+```
+
+::: {.panel-tabset}
+
+### RF {.unnumbered}
+
+```{r tab-cv-rf}
+dt_tab(for_model(tab_cv, "RF"), caption = "Mean and sd over the 5 folds for the selected configuration (optimistic: the same folds are used for tuning), Random Forest.")
+```
+
+### kNN {.unnumbered}
+
+```{r tab-cv-knn}
+dt_tab(for_model(tab_cv, "kNN"), caption = "Mean and sd over the 5 folds for the selected configuration (optimistic: the same folds are used for tuning), k-NN.")
+```
+
+:::
+
+::: {.callout-note icon=false}
+## Comment
+
+_[To be completed]_
+:::
+
+## CV versus test
+
+Points with bars: mean ± sd over the CV folds of the selected configuration.
+Crosses: test-set value. A systematic CV > test gap points to tuning optimism
+or to differences between training and test. In the AUPRC panel the dashed
+line is the test-set prevalence.
+
+```{r fig-cv-test}
+#| fig-height: 7
+cvt <- cmp |>
+  filter(metric %in% c("classif.auc", "classif.prauc", "classif.bacc", "classif.mcc")) |>
+  mutate(Metric = droplevels(Metric))
+pd <- position_dodge(width = 0.6)
+
+ggplot(cvt, aes(Representation, colour = Model, group = Model)) +
+  geom_pointrange(aes(y = CV, ymin = CV - CV_SD, ymax = CV + CV_SD,
+                      shape = "CV (mean ± sd)"), position = pd) +
+  geom_point(aes(y = Test, shape = "Test"), size = 3, stroke = 1.2, position = pd) +
+  geom_hline(data = data.frame(Metric = factor("AUPRC", levels = levels(cvt$Metric)),
+                               y = prev_test),
+             aes(yintercept = y), linetype = 2, colour = "grey50") +
+  facet_wrap(~ Metric, scales = "free_y") +
+  scale_colour_manual(values = MODEL_COLS) +
+  scale_shape_manual(values = c("CV (mean ± sd)" = 16, "Test" = 4)) +
+  labs(x = NULL, y = NULL, colour = "Model", shape = NULL) +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1), legend.position = "top")
+```
+
+::: {.callout-note icon=false}
+## Comment
+
+_[To be completed]_
+:::
+
+## Variability across CV folds
+
+Each point is one fold of the selected configuration; the horizontal bar is
+the mean.
+
+```{r fig-folds}
+#| fig-height: 7
+metr <- c("classif.auc", "classif.prauc", "classif.bacc", "classif.mcc")
+dd <- cv_folds |>
+  pivot_longer(all_of(metr), names_to = "metric", values_to = "value") |>
+  mutate(Metric = droplevels(lab_metric(metric)),
+         Representation = lab_rep(representation),
+         Model = lab_clf(classifier))
+
+ggplot(dd, aes(Representation, value, colour = Model)) +
+  geom_point(position = position_dodge(width = 0.6), alpha = 0.6, size = 2) +
+  stat_summary(fun = mean, geom = "crossbar", width = 0.5,
+               position = position_dodge(width = 0.6)) +
+  { if (!is.na(prev_train))
+      geom_hline(data = data.frame(Metric = factor("AUPRC", levels = levels(dd$Metric)),
+                                   y = prev_train),
+                 aes(yintercept = y), linetype = 2, colour = "grey50") } +
+  facet_wrap(~ Metric, scales = "free_y") +
+  scale_colour_manual(values = MODEL_COLS) +
+  labs(x = NULL, y = NULL, colour = "Model") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1), legend.position = "top")
+```
+
+::: {.callout-note icon=false}
+## Comment
+
+_[To be completed]_
+:::
+
+## ROC and Precision–Recall curves on the test set
+
+```{r curves}
+grid_rm <- distinct(test_pred, representation, classifier)
+
+roc_df <- pmap(grid_rm, \(representation, classifier) {
+  d <- test_pred[test_pred$representation == representation &
+                 test_pred$classifier == classifier, ]
+  r <- pROC::roc(d$truth, d$prob.low, levels = c("pass", "low"),
+                 direction = "<", quiet = TRUE)
+  tibble(representation, classifier,
+         fpr = 1 - r$specificities, tpr = r$sensitivities)
+}) |> list_rbind()
+
+pr_df <- pmap(grid_rm, \(representation, classifier) {
+  d  <- test_pred[test_pred$representation == representation &
+                  test_pred$classifier == classifier, ]
+  pr <- PRROC::pr.curve(scores.class0 = d$prob.low[d$truth == "low"],
+                        scores.class1 = d$prob.low[d$truth == "pass"], curve = TRUE)
+  tibble(representation, classifier,
+         recall = pr$curve[, 1], precision = pr$curve[, 2])
+}) |> list_rbind()
+```
+
+```{r fig-roc}
+#| fig-height: 4.5
+ggplot(roc_df, aes(fpr, tpr, colour = lab_rep(representation))) +
+  geom_abline(linetype = 2, colour = "grey60") +
+  geom_path(linewidth = 0.7) +
+  facet_wrap(~ lab_clf(classifier)) +
+  coord_equal() +
+  scale_colour_manual(values = REP_COLS) +
+  labs(x = "1 − specificity", y = "Sensitivity", colour = NULL,
+       title = "ROC on the test set") +
+  theme_bw()
+```
+
+```{r fig-pr}
+#| fig-height: 4.5
+ggplot(pr_df, aes(recall, precision, colour = lab_rep(representation))) +
+  geom_hline(yintercept = prev_test, linetype = 2, colour = "grey60") +
+  geom_path(linewidth = 0.7) +
+  facet_wrap(~ lab_clf(classifier)) +
+  coord_cartesian(ylim = c(0, 1)) +
+  scale_colour_manual(values = REP_COLS) +
+  labs(x = "Recall", y = "Precision", colour = NULL,
+       title = "Precision–Recall on the test set",
+       caption = "Dashed line: low_qc prevalence in the test set (random classifier).") +
+  theme_bw()
+```
+
+::: {.callout-note icon=false}
+## Comment
+
+_[To be completed]_
+:::
+
+## Distribution of predicted probabilities on the test set
+
+How well the predicted probabilities $\hat p(\text{low})$ separate the two
+classes. The vertical line is the 0.5 threshold used for threshold-dependent
+metrics.
+
+```{r fig-scores}
+#| fig-height: 5.5
+ggplot(test_pred, aes(prob.low, fill = truth)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 40,
+                 position = "identity", alpha = 0.5) +
+  geom_vline(xintercept = 0.5, linetype = 2) +
+  facet_grid(lab_clf(classifier) ~ lab_rep(representation), scales = "free_y") +
+  scale_fill_manual(values = c(pass = "grey50", low = "#d62728")) +
+  labs(x = expression(hat(p)(low)), y = "Density", fill = "True class") +
+  theme_bw() +
+  theme(legend.position = "top")
+```
+
+::: {.callout-note icon=false}
+## Comment
+
+_[To be completed]_
+:::
+
+## Hyperparameters
+
+### Random Forest
+
+Mean CV AUPRC for each grid combination. Colour shows the distance from the
+best configuration for the same representation (in bold).
+
+```{r fig-tune-rf}
+#| fig-height: 6
+rf_arch <- cv_arch |>
+  filter(classifier == "rf") |>
+  group_by(representation) |>
+  mutate(delta = classif.prauc - max(classif.prauc),
+         best  = classif.prauc == max(classif.prauc)) |>
+  ungroup()
+
+ggplot(rf_arch, aes(factor(classif.ranger.mtry), factor(classif.ranger.min.node.size),
+                    fill = delta)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = f3(classif.prauc),
+                fontface = ifelse(best, "bold", "plain")), size = 3) +
+  facet_wrap(~ lab_rep(representation), ncol = 3) +
+  scale_fill_distiller(palette = "Blues", direction = 1) +
+  labs(x = "mtry", y = "min.node.size", fill = "Δ AUPRC\nvs best") +
+  theme_bw()
+```
+
+### k-NN
+
+```{r fig-tune-knn}
+#| fig-height: 4
+cv_arch |>
+  filter(classifier == "knn") |>
+  ggplot(aes(classif.kknn.k, classif.prauc, colour = lab_rep(representation))) +
+  geom_line() +
+  geom_point(size = 2) +
+  scale_x_continuous(breaks = c(5, 10, 20)) +
+  scale_colour_manual(values = REP_COLS) +
+  labs(x = "k", y = "Mean CV AUPRC", colour = NULL) +
+  theme_bw()
+```
+
+### Selected configurations
+
+```{r tab-best-params}
+best_cfg <- cv_arch |>
+  group_by(representation, classifier) |>
+  slice_max(classif.prauc, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  mutate(Representation = lab_rep(representation), Model = lab_clf(classifier)) |>
+  arrange(Representation)
+```
+
+::: {.panel-tabset}
+
+#### RF {.unnumbered}
+
+```{r tab-best-params-rf}
+dt_tab(for_model(best_cfg, "RF") |> select(Representation, mtry = classif.ranger.mtry, min.node.size = classif.ranger.min.node.size, `CV AUPRC` = classif.prauc), caption = "Selected configuration for each representation, Random Forest.")
+```
+
+#### kNN {.unnumbered}
+
+```{r tab-best-params-knn}
+dt_tab(for_model(best_cfg, "kNN") |> select(Representation, k = classif.kknn.k, `CV AUPRC` = classif.prauc), caption = "Selected configuration for each representation, k-NN.")
+```
+
+:::
+
+::: {.callout-note icon=false}
+## Comment
+
+_[To be completed]_
+:::
+
+## Which PCs the Random Forest uses
+
+Impurity-based importance in the final RF model (trained on the whole training
+set), expressed as a share of the total importance for each representation.
+PCs are numbered in order of variance explained in the training set.
+
+```{r fig-imp}
+#| eval: !expr LOAD_RDS
+#| fig-height: 7
+imp_sh <- imp |>
+  group_by(representation) |>
+  mutate(share = importance / sum(importance),
+         pc = as.integer(sub("^PC", "", feature))) |>
+  ungroup() |>
+  mutate(Representation = lab_rep(representation))
+
+imp_sh |>
+  group_by(Representation) |>
+  slice_max(share, n = 10) |>
+  ungroup() |>
+  mutate(key = reorder(paste(feature, Representation, sep = "___"), share)) |>
+  ggplot(aes(share, key, fill = Representation)) +
+  geom_col(show.legend = FALSE) +
+  facet_wrap(~ Representation, scales = "free_y", ncol = 3) +
+  scale_y_discrete(labels = \(x) sub("___.*", "", x)) +
+  scale_x_continuous(labels = scales::percent) +
+  scale_fill_manual(values = REP_COLS) +
+  labs(x = "Share of total importance", y = NULL,
+       title = "Top 10 PCs by importance (Random Forest)") +
+  theme_bw()
+```
+
+```{r fig-imp-profile}
+#| eval: !expr LOAD_RDS
+#| fig-height: 4
+ggplot(imp_sh, aes(pc, share, colour = Representation)) +
+  geom_line() +
+  geom_point(size = 1) +
+  scale_y_continuous(labels = scales::percent) +
+  scale_colour_manual(values = REP_COLS) +
+  labs(x = "PC index", y = "Share of importance", colour = NULL,
+       title = "Importance across the 50 PCs") +
+  theme_bw()
+```
+
+```{r tab-imp-conc}
+#| eval: !expr LOAD_RDS
+imp_sh |>
+  group_by(Representation) |>
+  arrange(desc(share), .by_group = TRUE) |>
+  summarise(`Top 1 (%)` = 100 * first(share),
+            `Top 5 (%)` = 100 * sum(head(share, 5)),
+            `Top 10 (%)` = 100 * sum(head(share, 10)),
+            `Most important PC` = first(feature)) |>
+  dt_tab(digits = 1, caption = "Importance concentration: share of the most important PC and of the top 5 and top 10.")
+```
+
+::: {.callout-note icon=false}
+## Comment
+
+_[To be completed]_
+:::
+
+## Computing time and memory
+
+### Time per pipeline step
+
+```{r tab-time}
+step_order <- c("load_dataset", "create_train_task", "create_test_task",
+                "cv_tuning_and_refit", "final_refit", "test_prediction",
+                "save_final_model")
+tab_time <- resources |>
+  mutate(step = factor(step, levels = step_order)) |>
+  select(representation, classifier, step, seconds) |>
+  pivot_wider(names_from = step, values_from = seconds, names_sort = TRUE) |>
+  mutate(Representation = lab_rep(representation), Model = lab_clf(classifier),
+         across(any_of(step_order), \(x) x / 60)) |>
+  arrange(Representation) |>
+  select(Representation, Model, any_of(step_order))
+
+tab_cv_times <- cv_times |>
+  pivot_wider(names_from = step, values_from = seconds) |>
+  mutate(Representation = lab_rep(representation), Model = lab_clf(classifier)) |>
+  arrange(Representation) |>
+  select(Representation, Model, any_of(c("time_train", "time_predict", "time_both")))
+```
+
+Minutes per step (main process). Tuning includes the refit on the training set
+performed by auto_tuner; `final_refit` (RF only) refits with all cores and
+importance.
+
+::: {.panel-tabset}
+
+#### RF {.unnumbered}
+
+```{r tab-time-rf}
+dt_tab(for_model(tab_time, "RF"), digits = 2, caption = "Minutes per step, Random Forest.")
+```
+
+#### kNN {.unnumbered}
+
+```{r tab-time-knn}
+dt_tab(for_model(tab_time, "kNN"), digits = 2, caption = "Minutes per step, k-NN.")
+```
+
+:::
+
+Seconds per CV fold (mean) for the selected configuration; `time_train`
+includes preprocessing + fit.
+
+::: {.panel-tabset}
+
+#### RF {.unnumbered}
+
+```{r tab-cv-times-rf}
+dt_tab(for_model(tab_cv_times, "RF"), digits = 1, caption = "Seconds per CV fold, Random Forest.")
+```
+
+#### kNN {.unnumbered}
+
+```{r tab-cv-times-knn}
+dt_tab(for_model(tab_cv_times, "kNN"), digits = 1, caption = "Seconds per CV fold, k-NN.")
+```
+
+:::
+
+### Preprocessing inside the pipeline
+
+Times recorded by the workers for each preprocessing call (all tuning
+configurations and folds, plus the refit and the test prediction).
+
+```{r tab-prep}
+tab_prep <- prep_t |>
+  mutate(step = paste(step, phase, sep = " · ")) |>
+  group_by(representation, classifier, step) |>
+  summarise(s = mean(seconds), .groups = "drop") |>
+  pivot_wider(names_from = step, values_from = s) |>
+  mutate(Representation = lab_rep(representation), Model = lab_clf(classifier)) |>
+  arrange(Representation) |>
+  select(Representation, Model, everything(), -representation, -classifier)
+```
+
+::: {.panel-tabset}
+
+#### RF {.unnumbered}
+
+```{r tab-prep-rf}
+dt_tab(for_model(tab_prep, "RF"), digits = 2, caption = "Mean seconds per call, by step and phase (train = fit, predict = projection), Random Forest.")
+```
+
+#### kNN {.unnumbered}
+
+```{r tab-prep-knn}
+dt_tab(for_model(tab_prep, "kNN"), digits = 2, caption = "Mean seconds per call, by step and phase (train = fit, predict = projection), k-NN.")
+```
+
+:::
+
+```{r fig-prep}
+#| fig-height: 4.5
+prep_t |>
+  mutate(step = factor(step, levels = c("normalization", "hvg", "pca_fit", "projection"))) |>
+  ggplot(aes(lab_rep(representation), seconds, colour = phase)) +
+  geom_boxplot(outlier.size = 0.6) +
+  facet_wrap(~ step, scales = "free_y", nrow = 1) +
+  labs(x = NULL, y = "Seconds per call", colour = "Phase") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1), legend.position = "top")
+```
+
+### Memory
+
+```{r tab-ram}
+tab_ram <- bind_rows(
+  resources |>
+    group_by(representation, classifier) |>
+    summarise(`Max RSS main process (GiB)` = max(rss_after_mib) / 1024,
+              .groups = "drop"),
+  prep_t |>
+    group_by(representation, classifier) |>
+    summarise(`Max RSS worker (GiB)` = max(rss_after_mib) / 1024, .groups = "drop")
+) |>
+  group_by(representation, classifier) |>
+  summarise(across(everything(), \(x) max(x, na.rm = TRUE)), .groups = "drop") |>
+  mutate(Representation = lab_rep(representation), Model = lab_clf(classifier)) |>
+  arrange(Representation) |>
+  select(Representation, Model, starts_with("Max RSS"))
+
+tab_mem <- mem |>
+  mutate(object = recode(object, representation = "input matrix")) |>
+  pivot_wider(names_from = object, values_from = size_mib) |>
+  mutate(Representation = lab_rep(representation), Model = lab_clf(classifier)) |>
+  arrange(Representation) |>
+  select(Representation, Model, everything(), -representation, -classifier)
+```
+
+Observed RSS peaks, sampled before/after each step (true peaks are
+underestimated).
+
+::: {.panel-tabset}
+
+#### RF {.unnumbered}
+
+```{r tab-ram-rf}
+dt_tab(for_model(tab_ram, "RF"), digits = 2, caption = "RSS peaks (GiB), Random Forest.")
+```
+
+#### kNN {.unnumbered}
+
+```{r tab-ram-knn}
+dt_tab(for_model(tab_ram, "kNN"), digits = 2, caption = "RSS peaks (GiB), k-NN.")
+```
+
+:::
+
+In-memory size of the main objects (MiB).
+
+::: {.panel-tabset}
+
+#### RF {.unnumbered}
+
+```{r tab-mem-rf}
+dt_tab(for_model(tab_mem, "RF"), digits = 1, caption = "Object sizes (MiB), Random Forest.")
+```
+
+#### kNN {.unnumbered}
+
+```{r tab-mem-knn}
+dt_tab(for_model(tab_mem, "kNN"), digits = 1, caption = "Object sizes (MiB), k-NN.")
+```
+
+:::
+
+::: {.callout-note icon=false}
+## Comment
+
+_[To be completed]_
+:::
+
+# Notes and limitations
+
+- **No nested CV.** The CV metrics of the selected configuration are
+  optimistic because the same folds are used to select it; the test set is the
+  reference. With small grids (3 configs for k-NN, 20 for RF) the optimism
+  should be limited.
+- **A single training/test split.** The test estimate depends on that split.
+- **Non-stratified CV folds.** `rsmp("cv")` without a stratum column: the
+  prevalence of `low` may vary across folds (see the fold table).
+- **Threshold 0.5, no class weights.** With `low` as the minority class,
+  sensitivity, F1 and MCC depend strongly on the threshold. AUROC and AUPRC are
+  the most reliable comparison between representations.
+- **Size factors computed on the set being predicted.** For libsize and scran,
+  validation/test cells are normalised with the same procedure as training but
+  with parameters estimated on those cells (centring, clusters,
+  deconvolution). This does not affect logcounts (raw) or the FM embeddings.
+- **50-component PCA for all representations.** This makes the comparison
+  fair, but for FM embeddings the PCA may discard information present in the
+  original dimensions.
+- **Impurity-based importance.** Computed on a single (final) model and prone
+  to bias; it shows which PCs the RF uses, not which ones carry causal
+  information about quality.
+- **Approximate memory measurements.** RSS is sampled before/after each step;
+  workers (forks) are measured separately and shared memory may be counted
+  more than once.
+
+::: {.callout-note icon=false}
+## Comment
+
+_[To be completed]_
+:::
+
+# Conclusions
+
+::: {.callout-note icon=false}
+## Comment
+
+_[To be completed]_
+:::
+
+# Reproducibility
+
+- **Script:** `low_qc` classification pipeline (one run per representation ×
+  classifier; arguments: SCE path, representation, classifier).
+- **Runs used in this report** (in ``r RES_DIR``):
+
+```{r tab-runs}
+runs |>
+  transmute(Representation = lab_rep(representation),
+            Model = lab_clf(classifier),
+            Folder = name) |>
+  kable()
+```
+
+- **Files read for each run:** `comparison.csv`, `cv_best_folds.csv`,
+  `cv_results.csv`, `cv_times.csv`, `test_predictions.csv`, `resources.csv`,
+  `preprocessing_timings.csv`, `memory.csv`, `config.rds`, `partitions.rds`,
+  `cv_folds.rds`; with `LOAD_RDS = TRUE` also `cv_results.rds` and
+  `final_model.rds`.
+- **Seeds:** `set.seed(42)` at the start of each run (CV folds); PCA with
+  `seed = 1`; ranger with `seed = 42`; split from `sce$is_train`.
+
+<details>
+<summary>R session of the first run</summary>
+
+```{r session-run}
+#| echo: false
+#| comment: ""
+cat(readLines(file.path(runs$dir[1], "session_info.txt")), sep = "\n")
+```
+
+</details>
+
+<details>
+<summary>R session used for rendering</summary>
+
+```{r session}
+sessionInfo()
+```
+
+</details>

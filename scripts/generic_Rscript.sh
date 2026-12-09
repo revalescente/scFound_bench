@@ -1,10 +1,10 @@
 #!/bin/bash
 #SBATCH --job-name=rscript_exec
 #SBATCH --partition=cpu
-#SBATCH --time=10:00:00
+#SBATCH --time=20:00:00
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=16
-#SBATCH --mem=256G
+#SBATCH --cpus-per-task=20
+#SBATCH --mem=200G
 #SBATCH --output=/home/%u/scFound_bench/outputs/rscript_exec-%j.out
 #SBATCH --error=/home/%u/scFound_bench/logs/rscript_exec-%j.err
 
@@ -17,9 +17,9 @@ echo "Allocated CPUs: $SLURM_CPUS_PER_TASK"
 
 # 1. Pulizia e caricamento del modulo
 module purge
-module load apptainer-bioconductor/3.23
+module load micromamba/bioc-3.23
 
 # 2. Esecuzione dello script R
-Rscript /home/vreffo/scFound_bench/r_scripts/cellxgene_QC/open_heart.R
+Rscript /home/vreffo/scFound_bench/r_scripts/predicts/quality_prediction/lowqc_mlr3_template.R
 
 echo "End time: $(date)"

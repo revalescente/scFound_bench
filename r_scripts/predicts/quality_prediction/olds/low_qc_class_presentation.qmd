@@ -1,0 +1,495 @@
+---
+title: "Classificazione delle cellule low_qc da rappresentazioni a 50 PC"
+subtitle: "BE1 · Random Forest e k-NN · CV stratificata a 5 fold"
+author: "Valerio Reffo"
+date: today
+lang: it
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    code-fold: true
+    code-summary: "Codice"
+    embed-resources: true
+    theme: cosmo
+    fig-width: 9
+    fig-height: 5
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(tidyr)
+  library(purrr)
+  library(ggplot2)
+  library(knitr)
+  library(pROC)
+  library(PRROC)
+})
+
+## Cartella con l'output di low_qc_classification_pca.R
+RES_DIR <- "~/scFound_bench/r_scripts/predicts/quality_prediction/results_low_qc_pca"
+
+res      <- readRDS(file.path(RES_DIR, "cv_results_pca50.rds"))
+metrics  <- res$metrics
+oof      <- res$oof
+oof_perf <- res$oof_perf
+tune_rf  <- res$tune_rf
+tune_knn <- res$tune_knn
+imp      <- res$importance
+
+## Parametri del run: devono coincidere con low_qc_classification_pca.R
+K             <- 5
+N_PC          <- 50
+N_HVG         <- 2000
+MIN_CL        <- 100
+RF_TREES      <- 5000
+RF_TUNE_TREES <- 1000
+KNN_K_GRID    <- c(5, 10, 20)
+N_GENES       <- 36753
+
+REP_LEVELS <- c("logcounts_raw", "logcounts_libsize", "logcounts_scran",
+                "scGPT", "GeneFormer")
+REP_LABELS <- c("logcounts (raw)", "logcounts (libsize)", "logcounts (scran)",
+                "scGPT", "GeneFormer")
+lab_rep <- function(x) factor(x, levels = REP_LEVELS, labels = REP_LABELS)
+
+MODEL_COLS <- c(RF = "#1f77b4", kNN = "#d62728")
+REP_COLS   <- setNames(c("#4C78A8", "#72B7B2", "#54A24B", "#F58518", "#B279A2"),
+                       REP_LABELS)
+
+METRIC_LABELS <- c(auroc = "AUROC", auprc = "AUPRC",
+                   balanced_accuracy = "Balanced accuracy", mcc = "MCC",
+                   sensitivity = "Sensibilità", specificity = "Specificità",
+                   precision = "Precisione", f1 = "F1", accuracy = "Accuracy")
+
+## Numeri del dataset (dalle predizioni out-of-fold)
+oof_one <- oof[oof$representation == REP_LEVELS[1], ]
+n_cells <- nrow(oof_one)
+n_low   <- sum(oof_one$truth == "low")
+prev    <- n_low / n_cells
+
+f3 <- function(x) formatC(x, format = "f", digits = 3)
+```
+
+# Obiettivo
+
+Vogliamo capire **quanto bene si può riconoscere una cellula di bassa qualità
+(`low_qc`)** a partire da diverse rappresentazioni dello stesso dataset, e se gli
+embedding dei foundation model (scGPT, GeneFormer) contengono più o meno
+informazione sulla qualità rispetto alle rappresentazioni classiche basate sui
+logcounts.
+
+Per rendere il confronto alla pari, **tutte le rappresentazioni sono ridotte alle
+prime `r N_PC` componenti principali** e date in input agli stessi due
+classificatori, con gli stessi fold.
+
+# Dati
+
+- **Dataset:** BE1, `r format(N_GENES, big.mark = ".")` geni ×
+  `r format(n_cells, big.mark = ".")` cellule con etichetta `low_qc` non mancante.
+- **Etichetta:** `low_qc` come definita nella pipeline di QC del progetto
+  (`qc_definition.R`). Classe positiva: `low`.
+- **Bilanciamento:** `r format(n_low, big.mark = ".")` cellule `low`
+  (`r f3(prev * 100)`%) e `r format(n_cells - n_low, big.mark = ".")` cellule
+  `pass`.
+
+```{r class-balance}
+oof_one |>
+  count(fold, truth) |>
+  pivot_wider(names_from = truth, values_from = n) |>
+  mutate(`% low` = round(100 * low / (low + pass), 2)) |>
+  kable(caption = "Composizione dei fold (stratificati per classe).")
+```
+
+# Metodi
+
+## Schema di validazione
+
+Si usa una **CV stratificata a `r K` fold**, con **gli stessi fold** già usati in
+`low_qc_classification.R` (letti da `cv_setup.rds`), così i risultati sono
+confrontabili con le analisi precedenti.
+
+Dentro ogni fold, **tutto ciò che viene stimato dai dati è stimato solo sul
+training**: normalizzazione, geni altamente variabili, PCA e iperparametri dei
+modelli. Le cellule di test vengono solo proiettate e predette. In questo modo
+la stima dell'errore non è contaminata dalle cellule su cui viene valutata (niente
+data dipping), e la selezione degli iperparametri è annidata nella CV.
+
+```{mermaid}
+flowchart LR
+  A["BE1<br/>fold da cv_setup.rds"] --> B["Fold k<br/>training = 4 fold<br/>test = 1 fold"]
+  B --> C["Training:<br/>normalizzazione, HVG, PCA"]
+  C --> D["50 PC del training"]
+  B --> E["Test:<br/>proiezione sulle loading<br/>del training"]
+  D --> F["Tuning<br/>RF: errore OOB<br/>kNN: leave-one-out"]
+  F --> G["Refit sul training<br/>con i parametri ottimali"]
+  G --> H["Predizione del test"]
+  E --> H
+  H --> I["Metriche per fold<br/>+ predizioni out-of-fold"]
+```
+
+## Rappresentazioni
+
+Per ognuna delle cinque rappresentazioni si calcolano le prime `r N_PC` PC
+**dentro ogni fold**: PCA (`scrapper::runPca`) stimata sul training, centrata e
+non scalata; le cellule di test sono proiettate con la stessa centratura e le
+stesse loading.
+
+| Rappresentazione | Input della PCA | Parametri stimati sul training |
+|---|---|---|
+| logcounts (raw) | $\log_2(x + 1)$ sui counts, senza size factor | `r N_HVG` HVG, PCA |
+| logcounts (libsize) | $\log_2(x/s + 1)$, $s$ = library size / media delle library size del training | media delle library size, `r N_HVG` HVG, PCA |
+| logcounts (scran) | $\log_2(x/s + 1)$, $s$ = size factor per deconvoluzione (pooling) | cluster, size factor, `r N_HVG` HVG, PCA |
+| scGPT | embedding di cellula pre-addestrato (zero-shot) | PCA |
+| GeneFormer | embedding di cellula pre-addestrato (zero-shot) | PCA |
+
+**Dettagli:**
+
+- **HVG:** i `r N_HVG` geni con residuo più alto rispetto al trend media–varianza
+  (`scrapper::modelGeneVariances` + `chooseHighlyVariableGenes`), sul training.
+- **Size factor scran:** deconvoluzione con `scuttle::pooledSizeFactors`, sui
+  cluster ottenuti con scrapper (libsize → HVG → PCA → grafo SNN → clustering
+  multilevel). I cluster con meno di `r MIN_CL` cellule vengono assegnati al
+  cluster più vicino. Il pooling ha bisogno di più cellule insieme, quindi per il
+  test la stessa procedura è ripetuta sulle sole cellule di test, senza usare né
+  il training né le etichette. I size factor sono centrati a media 1 in ciascun
+  insieme.
+- **Embedding dei FM:** sono calcolati cellula per cellula da modelli congelati,
+  quindi non dipendono dalle altre cellule; dentro il fold si stima solo la PCA.
+  Le dimensioni a varianza nulla nel training vengono escluse.
+
+## Classificatori
+
+Entrambi i modelli producono una probabilità $\hat p(\text{low})$ e sono addestrati
+**senza pesi di classe**.
+
+**Random Forest** (`ranger`, probability forest):
+
+- griglia di iperparametri: `mtry` $\in \{4, 7, 14, 21\}$ × `min.node.size` $\in \{1, 5, 10, 25\}$;
+- per ogni combinazione, forest da `r format(RF_TUNE_TREES, big.mark = ".")`
+  alberi sul training e calcolo del **Brier score out-of-bag**;
+- refit sull'intero training del fold con la combinazione migliore e
+  `r format(RF_TREES, big.mark = ".")` alberi; importanza delle variabili per
+  impurità.
+
+**k-NN** (`BiocNeighbors`, ricerca esatta, distanza euclidea sulle `r N_PC` PC):
+
+- voto pesato per l'inverso della distanza (come
+  `KNeighborsClassifier(weights = "distance")`);
+  $\hat p(\text{low}) = \sum_{j} w_j \, \mathbb{1}[y_j = \text{low}] / \sum_j w_j$,
+  con $w_j = 1/d_j$;
+- $k \in \{`r paste(KNN_K_GRID, collapse = ", ")`\}$ scelto con
+  **leave-one-out sul training** (Brier score), dove ogni cellula è predetta dai
+  suoi vicini escludendo se stessa;
+- predizione del test con il $k$ scelto, usando tutto il training come
+  riferimento.
+
+## Metriche
+
+Per ogni fold e per ogni coppia rappresentazione × modello:
+
+- **indipendenti dalla soglia:** AUROC e AUPRC. L'AUPRC di un classificatore
+  casuale è pari alla prevalenza (`r f3(prev)`), che è il riferimento da tenere
+  a mente;
+- **alla soglia 0.5:** sensibilità, specificità, precisione, F1, balanced
+  accuracy, MCC.
+
+Le metriche sono riportate in due modi: **media ± sd sui `r K` fold** e
+**sulle predizioni out-of-fold aggregate** (ogni cellula predetta una volta, dal
+modello che non l'ha vista in training).
+
+# Risultati
+
+## Prestazioni complessive
+
+```{r best}
+best_auprc <- oof_perf |> slice_max(auprc, n = 1)
+best_auroc <- oof_perf |> slice_max(auroc, n = 1)
+```
+
+Sulle predizioni out-of-fold, l'AUPRC più alta è di
+**`r best_auprc$model` su `r lab_rep(best_auprc$representation)`**
+(AUPRC = `r f3(best_auprc$auprc)`, contro `r f3(prev)` di un classificatore
+casuale); l'AUROC più alta è di
+**`r best_auroc$model` su `r lab_rep(best_auroc$representation)`**
+(AUROC = `r f3(best_auroc$auroc)`).
+
+```{r tab-fun}
+## Tabella delle metriche OOF aggregate per un modello
+tab_pooled <- function(mdl) {
+  oof_perf |>
+    filter(model == mdl) |>
+    mutate(representation = lab_rep(representation)) |>
+    arrange(desc(auroc)) |>
+    select(Rappresentazione = representation,
+           AUROC = auroc, AUPRC = auprc, `Bal. acc.` = balanced_accuracy,
+           Sens. = sensitivity, Spec. = specificity, Prec. = precision,
+           F1 = f1, MCC = mcc) |>
+    kable(digits = 3,
+          caption = paste0(mdl, ": metriche sulle predizioni out-of-fold aggregate ",
+                           "(soglia 0.5 per le metriche a soglia)."))
+}
+
+## Tabella media ± sd sui fold per un modello
+tab_folds <- function(mdl) {
+  metrics |>
+    filter(model == mdl) |>
+    group_by(representation) |>
+    summarise(across(c(auroc, auprc, balanced_accuracy, sensitivity,
+                       specificity, precision, f1, mcc),
+                     \(x) sprintf("%.3f ± %.3f", mean(x), sd(x))),
+              .groups = "drop") |>
+    mutate(representation = lab_rep(representation)) |>
+    arrange(desc(auroc)) |>
+    select(Rappresentazione = representation,
+           AUROC = auroc, AUPRC = auprc, `Bal. acc.` = balanced_accuracy,
+           Sens. = sensitivity, Spec. = specificity, Prec. = precision,
+           F1 = f1, MCC = mcc) |>
+    kable(caption = paste0(mdl, ": media ± sd sui ", K, " fold."))
+}
+```
+
+### Predizioni out-of-fold aggregate
+
+::: {.panel-tabset}
+
+#### Random Forest
+
+```{r tab-pooled-rf}
+tab_pooled("RF")
+```
+
+#### k-NN
+
+```{r tab-pooled-knn}
+tab_pooled("kNN")
+```
+
+:::
+
+### Media ± sd sui fold
+
+::: {.panel-tabset}
+
+#### Random Forest
+
+```{r tab-folds-rf}
+tab_folds("RF")
+```
+
+#### k-NN
+
+```{r tab-folds-knn}
+tab_folds("kNN")
+```
+
+:::
+
+## Variabilità tra fold
+
+Ogni punto è un fold; la barra orizzontale è la media. Nel pannello AUPRC la
+linea tratteggiata è la prevalenza, cioè l'AUPRC attesa da un classificatore
+casuale.
+
+```{r fig-folds}
+#| fig-height: 7
+metr <- c("auroc", "auprc", "balanced_accuracy", "mcc")
+dd <- metrics |>
+  pivot_longer(all_of(metr), names_to = "metric", values_to = "value") |>
+  mutate(metric = factor(METRIC_LABELS[metric], levels = METRIC_LABELS[metr]),
+         representation = lab_rep(representation))
+
+ggplot(dd, aes(representation, value, colour = model)) +
+  geom_point(position = position_dodge(width = 0.6), alpha = 0.6, size = 2) +
+  stat_summary(fun = mean, geom = "crossbar", width = 0.5,
+               position = position_dodge(width = 0.6)) +
+  geom_hline(data = data.frame(metric = factor("AUPRC", levels = levels(dd$metric)),
+                               y = prev),
+             aes(yintercept = y), linetype = 2, colour = "grey50") +
+  facet_wrap(~ metric, scales = "free_y") +
+  scale_colour_manual(values = MODEL_COLS) +
+  labs(x = NULL, y = NULL, colour = "Modello") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1),
+        legend.position = "top")
+```
+
+## Curve ROC e Precision–Recall (out-of-fold)
+
+```{r curves}
+grid_rm <- expand_grid(representation = REP_LEVELS, model = c("RF", "kNN"))
+
+roc_df <- pmap(grid_rm, \(representation, model) {
+  d <- oof[oof$representation == representation, ]
+  r <- pROC::roc(d$truth, d[[paste0("p_", model)]], levels = c("pass", "low"),
+                 direction = "<", quiet = TRUE)
+  data.frame(representation, model,
+             fpr = 1 - r$specificities, tpr = r$sensitivities)
+}) |> list_rbind()
+
+pr_df <- pmap(grid_rm, \(representation, model) {
+  d  <- oof[oof$representation == representation, ]
+  s  <- d[[paste0("p_", model)]]
+  pr <- PRROC::pr.curve(scores.class0 = s[d$truth == "low"],
+                        scores.class1 = s[d$truth == "pass"], curve = TRUE)
+  data.frame(representation, model,
+             recall = pr$curve[, 1], precision = pr$curve[, 2])
+}) |> list_rbind()
+```
+
+```{r fig-roc}
+#| fig-height: 4.5
+ggplot(roc_df, aes(fpr, tpr, colour = lab_rep(representation))) +
+  geom_abline(linetype = 2, colour = "grey60") +
+  geom_path(linewidth = 0.7) +
+  facet_wrap(~ model) +
+  coord_equal() +
+  scale_colour_manual(values = REP_COLS) +
+  labs(x = "1 − specificità", y = "Sensibilità", colour = NULL,
+       title = "ROC out-of-fold") +
+  theme_bw()
+```
+
+```{r fig-pr}
+#| fig-height: 4.5
+ggplot(pr_df, aes(recall, precision, colour = lab_rep(representation))) +
+  geom_hline(yintercept = prev, linetype = 2, colour = "grey60") +
+  geom_path(linewidth = 0.7) +
+  facet_wrap(~ model) +
+  coord_cartesian(ylim = c(0, 1)) +
+  scale_colour_manual(values = REP_COLS) +
+  labs(x = "Recall", y = "Precisione", colour = NULL,
+       title = "Precision–Recall out-of-fold",
+       caption = "Linea tratteggiata: prevalenza di low_qc (classificatore casuale).") +
+  theme_bw()
+```
+
+## Iperparametri selezionati
+
+Ogni fold sceglie i propri iperparametri sul training; la tabella mostra le scelte
+fold per fold. Il valore di Brier riportato nei file di tuning è il minimo della
+griglia e quindi è ottimistico per costruzione: serve solo a documentare la
+scelta, non come stima della prestazione.
+
+```{r tab-tune-rf}
+tune_rf |>
+  mutate(representation = lab_rep(representation),
+         par = paste0(mtry, " / ", min.node.size)) |>
+  select(representation, fold, par) |>
+  pivot_wider(names_from = fold, names_prefix = "fold ", values_from = par) |>
+  arrange(representation) |>
+  rename(Rappresentazione = representation) |>
+  kable(caption = "Random Forest: mtry / min.node.size scelti con l'errore OOB.")
+```
+
+```{r tab-tune-knn}
+tune_knn |>
+  mutate(representation = lab_rep(representation)) |>
+  select(representation, fold, k) |>
+  pivot_wider(names_from = fold, names_prefix = "fold ", values_from = k) |>
+  arrange(representation) |>
+  rename(Rappresentazione = representation) |>
+  kable(caption = "k-NN: k scelto con leave-one-out sul training.")
+```
+
+## Quali PC usa la Random Forest
+
+Importanza per impurità, mediata sui fold ed espressa come quota dell'importanza
+totale di ciascuna rappresentazione. Le PC sono numerate in ordine di varianza
+spiegata nel training di ogni fold: l'ordine è stabile tra fold, ma la
+corrispondenza tra la PC $j$ di fold diversi è solo approssimata.
+
+```{r fig-imp}
+#| fig-height: 7
+imp_avg <- imp |>
+  group_by(representation, feature) |>
+  summarise(importance = mean(importance), .groups = "drop") |>
+  group_by(representation) |>
+  mutate(share = importance / sum(importance),
+         pc = sub(".*_PC", "PC", feature)) |>
+  slice_max(share, n = 10) |>
+  ungroup() |>
+  mutate(representation = lab_rep(representation),
+         key = reorder(paste(pc, representation, sep = "___"), share))
+
+ggplot(imp_avg, aes(share, key, fill = representation)) +
+  geom_col(show.legend = FALSE) +
+  facet_wrap(~ representation, scales = "free_y", ncol = 3) +
+  scale_y_discrete(labels = \(x) sub("___.*", "", x)) +
+  scale_x_continuous(labels = scales::percent) +
+  scale_fill_manual(values = REP_COLS) +
+  labs(x = "Quota dell'importanza totale", y = NULL,
+       title = "Top 10 PC per importanza (Random Forest)") +
+  theme_bw()
+```
+
+```{r tab-imp-conc}
+imp |>
+  group_by(representation, feature) |>
+  summarise(importance = mean(importance), .groups = "drop") |>
+  group_by(representation) |>
+  arrange(desc(importance), .by_group = TRUE) |>
+  summarise(`Top 1` = first(importance) / sum(importance),
+            `Top 5` = sum(head(importance, 5)) / sum(importance),
+            `PC più importante` = sub(".*_PC", "PC", first(feature))) |>
+  mutate(representation = lab_rep(representation),
+         across(c(`Top 1`, `Top 5`), \(x) scales::percent(x, accuracy = 0.1))) |>
+  arrange(representation) |>
+  rename(Rappresentazione = representation) |>
+  kable(caption = "Quanto è concentrata l'importanza: quota della PC più importante e delle prime 5.")
+```
+
+## Tempi di calcolo
+
+```{r tab-time}
+metrics |>
+  group_by(representation, model) |>
+  summarise(fit = mean(time_min), pca = mean(time_pca_min), .groups = "drop") |>
+  pivot_wider(names_from = model, values_from = fit, names_prefix = "fit ") |>
+  mutate(representation = lab_rep(representation)) |>
+  arrange(representation) |>
+  select(Rappresentazione = representation,
+         `Preprocessing + PCA` = pca, `RF (tuning + fit)` = `fit RF`,
+         `k-NN (tuning + fit)` = `fit kNN`) |>
+  kable(digits = 1,
+        caption = "Minuti per fold (media). Run con 18 job in parallelo e 1 thread per job.")
+```
+
+# Note e limiti
+
+- **Soglia 0.5 senza pesi di classe.** Con una classe `low` minoritaria, le
+  metriche a soglia (sensibilità, F1, MCC) dipendono molto dalla soglia scelta.
+  AUROC e AUPRC sono il confronto più affidabile tra rappresentazioni.
+- **PCA a 50 componenti per tutti.** È ciò che rende il confronto alla pari, ma
+  per gli embedding dei FM la PCA può scartare informazione presente nelle
+  dimensioni originali.
+- **Normalizzazione scran sul test.** I size factor del test sono stimati sulle
+  sole cellule di test, perché la deconvoluzione richiede di raggruppare più
+  cellule; il test è quindi normalizzato con la stessa procedura del training ma
+  non con gli stessi parametri.
+- **Iperparametri diversi tra fold.** La CV stima la prestazione dell'intera
+  procedura (tuning + fit), non di un unico modello con parametri fissi.
+
+# Riproducibilità
+
+- **Script:** `low_qc_classification_pca.R` (esegue CV, salva i risultati);
+  fold e funzione di valutazione da `cv_setup.rds`, prodotto da
+  `low_qc_classification.R`.
+- **Output usati qui:** `cv_results_pca50.rds` in `r RES_DIR`.
+- **Seed:** fold fissati in `cv_setup.rds`; PCA con `seed = 1`; RF con
+  `seed = 100 + fold`; stream RNG per job gestiti da `furrr` (`seed = TRUE`).
+
+<details>
+<summary>Sessione R usata per il render</summary>
+
+```{r session}
+sessionInfo()
+```
+
+</details>

@@ -51,3 +51,7 @@ scFoundation/
 *.utf8.md
 **/.models/
 .models/
+*results_*/
+*_finetuned_*/
+*fine_tuning/
+*output_benchmark/
