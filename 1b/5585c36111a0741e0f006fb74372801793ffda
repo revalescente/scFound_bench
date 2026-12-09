@@ -1,0 +1,35 @@
+pipeline.R
+  s_0a8ac2553719e6::t_44f301c6d401e9 124
+  s_0a8ac2553719e6::t_13723397636592 59-60
+  s_0a8ac2553719e6::t_14fe28b303d1b8 15
+  s_0a8ac2553719e6::t_2cd7ec3ed7f82a 103,109
+  s_0a8ac2553719e6::t_5785d5c431a18d 152-153
+  s_0a8ac2553719e6::t_1c89de5883e1a1 342-360
+  s_0a8ac2553719e6::t_669fb0a9031889 54-55
+  s_0a8ac2553719e6::t_4be90e20216e27 165-170,175,179
+  s_0a8ac2553719e6::t_2d636900f1ee93 318-319
+  s_0a8ac2553719e6::t_6e2d904beffb09 229
+  s_0a8ac2553719e6::t_6866b0cfe1bb4a 235-238
+  s_0a8ac2553719e6::t_4dc128dfb08d71 269-270
+  s_0a8ac2553719e6::t_07e6f46b66faf4 132-137,139,141-146
+  s_0a8ac2553719e6::t_251790f4588835 338
+  s_0a8ac2553719e6::t_2001318b49c233 321-322
+report.Rmd
+  s_0a8ac2553719e6::t_a33d356971b55c 139,142
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "1b5585c36111a0741e0f006fb74372801793ffda",
+  "prompts": {},
+  "sessions": {
+    "s_0a8ac2553719e6": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_da5f8aedaffeRVYM5a3oQPFlTX",
+        "model": "nw-full"
+      },
+      "human_author": "Riccardo Ceccaroni <riccardo.ceccaroni.95@gmail.com>"
+    }
+  }
+}
