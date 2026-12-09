@@ -1,0 +1,23 @@
+pipeline.R
+  s_0a8ac2553719e6::t_4965ed95bf6920 65,68
+  s_0a8ac2553719e6::t_9ab5cbc53c0028 363
+  s_0a8ac2553719e6::t_012a9f4c3a15dd 67
+  s_0a8ac2553719e6::t_dda64f25d941ae 356
+  s_0a8ac2553719e6::t_7ac867d62d6c58 218
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a43c5510f62c88330c3342b48323b9566b5fb04f",
+  "prompts": {},
+  "sessions": {
+    "s_0a8ac2553719e6": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_da5f8aedaffeRVYM5a3oQPFlTX",
+        "model": "nw-full"
+      },
+      "human_author": "Riccardo Ceccaroni <riccardo.ceccaroni.95@gmail.com>"
+    }
+  }
+}
