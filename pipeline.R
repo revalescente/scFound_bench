@@ -62,21 +62,13 @@ sce <- sce[, !is.na(sce$low_qc)]
 cnt <- counts(sce)
 y <- factor(ifelse(sce$low_qc, "low", "pass"), levels = c("pass", "low"))
 cell_ids <- colnames(sce)
-raw_counts <- t(cnt)
-representations <- list(
-    raw_log = raw_counts,
-    libsize = raw_counts,
-    scran = raw_counts,
+X <- switch(dataset,
     scGPT = reducedDim(sce, "scGPT"),
-    geneformer = reducedDim(sce, "GeneFormer")
-)
+    geneformer = reducedDim(sce, "GeneFormer"),
+    t(cnt))
 
 train_idx <- if (USE_RANDOM) sort(sample(seq_along(y), floor(TRAIN_RATIO * length(y)))) else which(sce$is_train %in% TRUE)
 partitions <- list(train = train_idx, test = setdiff(seq_along(y), train_idx))
-get_dataset <- function(dataset, partition) {
-    idx <- partitions[[partition]]
-    list(X = representations[[dataset]][idx, , drop = FALSE], y = y[idx], idx = idx)
-}
 get_task <- function(dataset, partition) {
     idx <- partitions[[partition]]
 
@@ -223,7 +215,7 @@ get_pipeline <- function(
 
     prep <- Preprocessing$new(
         method = dataset,
-        X = representations[[dataset]],
+        X = X,
         n_hvg = n_hvg,
         n_pc = n_pc,
         threads = THREADS
@@ -361,15 +353,14 @@ fwrite(resources, file.path(RUN_DIR, "resources.csv"))
 objects <- list(
     sce = sce,
     counts = cnt,
-    representation = representations[[dataset]],
+    representation = X,
     task_train = task_train,
     task_test = task_test,
     archive = archive,
     final_model = final_model
 )
-size_fun <- if (requireNamespace("lobstr", quietly = TRUE)) lobstr::obj_size else object.size
 fwrite(
-    data.table(object = names(objects), size_mib = vapply(objects, function(x) as.numeric(size_fun(x)) / 1024^2, numeric(1))),
+    data.table(object = names(objects), size_mib = vapply(objects, object.size, numeric(1)) / 1024^2),
     file.path(RUN_DIR, "memory.csv")
 )
 config <- list(
