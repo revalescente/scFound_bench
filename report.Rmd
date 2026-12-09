@@ -33,7 +33,6 @@ metrics <- read_results("comparison.csv")
 resources <- read_results("resources.csv")
 memory <- read_results("memory.csv")
 tuning <- read_results("cv_results.csv")
-prep <- read_results("preprocessing_timings.csv")
 folds <- read_results("cv_best_folds.csv")
 cv_times <- read_results("cv_times.csv")
 keys <- c("sample", "representation", "classifier")
@@ -137,20 +136,14 @@ if (nrow(resources)) {
 
 ## Memory
 
-RSS is measured before and after each phase; it is not the peak combined memory of all workers. Object sizes must not be summed as total RAM.
+Memory is system-wide RAM used, sampled at 1 Hz; the value per phase is the peak. On a shared node it includes other jobs. Object sizes must not be summed as total RAM.
 
 ```{r}
-if (nrow(resources)) show_table(resources[, .(max_observed_RSS_GiB = max(rss_before_mib, rss_after_mib, na.rm = TRUE) / 1024), by = ids])
+if (nrow(resources)) show_table(resources[, .(mem_peak_mib = max(mem_peak_mib, na.rm = TRUE)), by = ids])
 ```
 
 ```{r}
 show_table(memory)
-```
-
-## Preprocessing
-
-```{r}
-if (nrow(prep)) show_table(prep[, .(calls = .N, mean_seconds = mean(seconds), sd_seconds = sd(seconds), max_observed_RSS_MiB = max(rss_before_mib, rss_after_mib)), by = c(ids, "phase", "step")])
 ```
 
 ## Cross-validation times

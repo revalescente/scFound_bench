@@ -12,6 +12,7 @@ suppressPackageStartupMessages({
     library(data.table)
     library(future)
     library(parallelly)
+    library(Rcollectl)
 })
 
 # Configuration ---------------------------------------------------------------
@@ -50,26 +51,13 @@ set.seed(SEED)
 
 # Resource monitoring ---------------------------------------------------------
 
-resources <- data.table()
-ram_mib <- function() as.numeric(ps::ps_memory_info()[["rss"]]) / 1024^2
-monitor <- function(step, expr) {
-    gc(verbose = FALSE)
-    before <- ram_mib()
-    start <- proc.time()[["elapsed"]]
-    result <- force(expr)
-    after <- ram_mib()
-    resources <<- rbind(resources, data.table(
-        step = step, seconds = proc.time()[["elapsed"]] - start,
-        rss_before_mib = before, rss_after_mib = after,
-        rss_delta_mib = after - before
-    ))
-    fwrite(resources, file.path(RUN_DIR, "resources.csv"))
-    result
-}
+collector <- cl_start(file.path(RUN_DIR, "resources"))
+stamp <- function(step) cl_timestamp(collector, step)
 
 # Load data and split --------------------------------------------------------
 
-sce <- monitor("load_dataset", readRDS(SCE_PATH))
+stamp("load_dataset")
+sce <- readRDS(SCE_PATH)
 sce <- sce[, !is.na(sce$low_qc)]
 cnt <- counts(sce)
 y <- factor(ifelse(sce$low_qc, "low", "pass"), levels = c("pass", "low"))
@@ -112,13 +100,13 @@ Preprocessing <- R6::R6Class(
         initialize = function(
             id = "pca", method, X,
             n_hvg = 2000L, n_pc = 50L,
-            threads = 1L, timing_dir = NULL
+            threads = 1L
         ) {
             super$initialize(
                 id = id,
                 can_subset_cols = FALSE,
                 packages = c("Matrix", "scrapper", "scran",
-                             "scuttle", "data.table", "ps")
+                             "scuttle", "data.table")
             )
 
             private$method <- method
@@ -126,7 +114,6 @@ Preprocessing <- R6::R6Class(
             private$n_hvg <- n_hvg
             private$n_pc <- n_pc
             private$threads <- threads
-            private$timing_dir <- timing_dir
             private$normalize <- method %in% c("raw_log", "libsize", "scran")
         }
     ),
@@ -134,38 +121,7 @@ Preprocessing <- R6::R6Class(
     private = list(
         method = NULL, X = NULL,
         n_hvg = NULL, n_pc = NULL, threads = NULL,
-        timing_dir = NULL, phase = NULL, normalize = NULL,
-
-        .rss = function() {
-            as.numeric(ps::ps_memory_info()[["rss"]]) / 1024^2
-        },
-
-        .timed = function(step, expr) {
-            start <- proc.time()[["elapsed"]]
-            before <- private$.rss()
-            result <- force(expr)
-
-            if (!is.null(private$timing_dir) && dir.exists(private$timing_dir)) {
-                path <- file.path(private$timing_dir,
-                                  paste0("worker_", Sys.getpid(), ".csv"))
-
-                exists <- file.exists(path)
-
-                data.table::fwrite(
-                    data.table::data.table(
-                        pid = Sys.getpid(),
-                        phase = private$phase,
-                        step = step,
-                        seconds = proc.time()[["elapsed"]] - start,
-                        rss_before_mib = before,
-                        rss_after_mib = private$.rss()
-                    ),
-                    path, append = exists, col.names = !exists
-                )
-            }
-
-            result
-        },
+        normalize = NULL,
 
         .input = function(task) {
             idx <- task$data(rows = task$row_ids, cols = "cell_idx")$cell_idx
@@ -173,32 +129,28 @@ Preprocessing <- R6::R6Class(
 
             if (!private$normalize) return(x)
 
-            private$.timed("normalization", {
-                sf <- switch(
-                    private$method,
-                    raw_log = rep(1, ncol(x)),
-                    libsize = Matrix::colSums(x),
-                    scran = scuttle::pooledSizeFactors(
-                        x, clusters = scran::quickCluster(x)
-                    )
+            sf <- switch(
+                private$method,
+                raw_log = rep(1, ncol(x)),
+                libsize = Matrix::colSums(x),
+                scran = scuttle::pooledSizeFactors(
+                    x, clusters = scran::quickCluster(x)
                 )
+            )
 
-                scrapper::normalizeCounts(
-                    x,
-                    size.factors = scrapper::centerSizeFactors(sf),
-                    log = TRUE, pseudo.count = 1,
-                    log.base = 2, delayed = FALSE
-                )
-            })
+            scrapper::normalizeCounts(
+                x,
+                size.factors = scrapper::centerSizeFactors(sf),
+                log = TRUE, pseudo.count = 1,
+                log.base = 2, delayed = FALSE
+            )
         },
 
         .project = function(task, x) {
             s <- self$state
 
-            P <- private$.timed("projection", {
-                p <- as.matrix(t(x[s$hvg, , drop = FALSE]) %*% s$rot)
-                sweep(p, 2, drop(s$mu %*% s$rot))
-            })
+            p <- as.matrix(t(x[s$hvg, , drop = FALSE]) %*% s$rot)
+            P <- sweep(p, 2, drop(s$mu %*% s$rot))
 
             colnames(P) <- paste0("PC", seq_len(ncol(P)))
             task$cbind(data.table::as.data.table(P))
@@ -207,27 +159,24 @@ Preprocessing <- R6::R6Class(
         },
 
         .train_task = function(task) {
-            private$phase <- "train"
             x <- private$.input(task)
 
             hvg <- if (private$normalize) {
-                private$.timed("hvg", {
-                    scrapper::chooseHighlyVariableGenes(
-                        scrapper::modelGeneVariances(
-                            x, num.threads = private$threads
-                        )$statistics$residuals,
-                        top = private$n_hvg
-                    )
-                })
+                scrapper::chooseHighlyVariableGenes(
+                    scrapper::modelGeneVariances(
+                        x, num.threads = private$threads
+                    )$statistics$residuals,
+                    top = private$n_hvg
+                )
             } else seq_len(nrow(x))
 
             z <- x[hvg, , drop = FALSE]
 
-            pc <- private$.timed("pca_fit", scrapper::runPca(
+            pc <- scrapper::runPca(
                 z, number = private$n_pc,
                 scale = FALSE, seed = 1,
                 num.threads = private$threads
-            ))
+            )
 
             self$state <- list(
                 hvg = hvg,
@@ -239,7 +188,6 @@ Preprocessing <- R6::R6Class(
         },
 
         .predict_task = function(task) {
-            private$phase <- "predict"
             private$.project(task, private$.input(task))
         }
     )
@@ -247,8 +195,6 @@ Preprocessing <- R6::R6Class(
 
 # Pipeline ------------------------------------------------------------------
 
-TIMING_DIR <- file.path(RUN_DIR, "worker_timings")
-dir.create(TIMING_DIR, showWarnings = FALSE)
 get_pipeline <- function(
     dataset, classifier,
     n_pc = N_PC, n_hvg = N_HVG
@@ -280,15 +226,16 @@ get_pipeline <- function(
         X = representations[[dataset]],
         n_hvg = n_hvg,
         n_pc = n_pc,
-        threads = THREADS,
-        timing_dir = TIMING_DIR
+        threads = THREADS
     )
 
     GraphLearner$new(prep %>>% learner)
 }
 
-task_train <- monitor("create_train_task", get_task(dataset, "train"))
-task_test <- monitor("create_test_task", get_task(dataset, "test"))
+stamp("create_train_task")
+task_train <- get_task(dataset, "train")
+stamp("create_test_task")
+task_test <- get_task(dataset, "test")
 pipeline <- get_pipeline(dataset, classifier)
 if (classifier == "rf") {
     pipeline$param_set$values$classif.ranger.mtry <- to_tune(c(1L, 2L, 5L, 10L, 15L))
@@ -319,7 +266,8 @@ at <- auto_tuner(
     store_models = FALSE
 )
 
-invisible(monitor("cv_tuning_and_refit", at$train(task_train)))
+stamp("cv_tuning_and_refit")
+invisible(at$train(task_train))
 
 plan(sequential)
 
@@ -367,9 +315,11 @@ if (classifier == "rf") {
     final_model$param_set$values$classif.ranger.num.trees <- RF_TREES
     final_model$param_set$values$classif.ranger.num.threads <- N_CORES
     final_model$param_set$values$classif.ranger.importance <- "impurity"
-    invisible(monitor("final_refit", final_model$train(task_train)))
+    stamp("final_refit")
+    invisible(final_model$train(task_train))
 }
-pred_test <- monitor("test_prediction", final_model$predict(task_test))
+stamp("test_prediction")
+pred_test <- final_model$predict(task_test)
 test_metrics <- pred_test$score(measures)
 comparison <- data.table(
     dataset = dataset,
@@ -385,9 +335,28 @@ saveRDS(pred_test, file.path(RUN_DIR, "test_predictions.rds"))
 predictions <- as.data.table(pred_test)
 predictions[, cell_id := cell_ids[partitions$test[row_ids]]]
 fwrite(predictions, file.path(RUN_DIR, "test_predictions.csv"))
-invisible(monitor("save_final_model", saveRDS(final_model, file.path(RUN_DIR, "final_model.rds"))))
+invisible(saveRDS(final_model, file.path(RUN_DIR, "final_model.rds")))
 
 # Resources and reproducibility ---------------------------------------------
+
+cl_stop(collector)
+path <- cl_result_path(collector)
+usage <- as.data.table(cl_parse(path, tz = Sys.timezone()))
+stamps <- fread(sub("[.]tab[.]gz$", ".timestamp.txt", path), header = FALSE,
+                col.names = c("step", "time"))
+stamps$time <- as.POSIXct(stamps$time, tz = Sys.timezone())
+usage[, step := pmin(findInterval(sampdate, stamps$time), nrow(stamps))]
+ends <- pmax(c(stamps$time[-1L], tail(usage$sampdate, 1L)), stamps$time)
+resources <- data.table(
+    i = seq_len(nrow(stamps)),
+    step = stamps$step,
+    seconds = as.numeric(ends - stamps$time)
+)
+resources[usage[step > 0, .(step, mem_peak_mib = max(MEM_Used) / 1024), by = step],
+          on = .(i = step), nomatch = 0L]
+resources[, i := NULL]
+fwrite(usage, file.path(RUN_DIR, "usage.csv"))
+fwrite(resources, file.path(RUN_DIR, "resources.csv"))
 
 objects <- list(
     sce = sce,
@@ -403,9 +372,6 @@ fwrite(
     data.table(object = names(objects), size_mib = vapply(objects, function(x) as.numeric(size_fun(x)) / 1024^2, numeric(1))),
     file.path(RUN_DIR, "memory.csv")
 )
-worker_files <- list.files(TIMING_DIR, pattern = "[.]csv$", full.names = TRUE)
-worker_times <- rbindlist(lapply(worker_files, fread))
-fwrite(worker_times, file.path(RUN_DIR, "preprocessing_timings.csv"))
 config <- list(
     dataset = dataset,
     classifier = classifier,
