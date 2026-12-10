@@ -1,0 +1,14 @@
+r_scripts/predicts/quality_prediction/pipeline.R
+  h_c24d027b38481a 15,39-40,54-55,59-60,62,65,67-68,95,101,116,124-129,131,133-138,144-145,157-162,167,171,218,221,227-230,233-234,236,261-262,310-311,313-314,330,334-352,355-356,363
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "ac31dc70657a9260efcdc2c60b041271e00bf7be",
+  "prompts": {},
+  "humans": {
+    "h_c24d027b38481a": {
+      "author": "Riccardo Ceccaroni <riccardo.ceccaroni.95@gmail.com>"
+    }
+  }
+}
