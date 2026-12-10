@@ -836,17 +836,9 @@ prep_t |>
 ### Memory
 
 ```{r tab-ram}
-tab_ram <- bind_rows(
-  resources |>
-    group_by(representation, classifier) |>
-    summarise(`Max RSS main process (GiB)` = max(rss_after_mib) / 1024,
-              .groups = "drop"),
-  prep_t |>
-    group_by(representation, classifier) |>
-    summarise(`Max RSS worker (GiB)` = max(rss_after_mib) / 1024, .groups = "drop")
-) |>
+tab_ram <- resources |>
   group_by(representation, classifier) |>
-  summarise(across(everything(), \(x) max(x, na.rm = TRUE)), .groups = "drop") |>
+  summarise(`Max RSS (GiB)` = max(mem_peak_mib) / 1024, .groups = "drop") |>
   mutate(Representation = lab_rep(representation), Model = lab_clf(classifier)) |>
   arrange(Representation) |>
   select(Representation, Model, starts_with("Max RSS"))
@@ -859,8 +851,8 @@ tab_mem <- mem |>
   select(Representation, Model, everything(), -representation, -classifier)
 ```
 
-Observed RSS peaks, sampled before/after each step (true peaks are
-underestimated).
+Peak RSS of the whole process tree (main R process plus all forked
+workers), sampled every second.
 
 ::: {.panel-tabset}
 
@@ -924,9 +916,10 @@ _[To be completed]_
 - **Impurity-based importance.** Computed on a single (final) model and prone
   to bias; it shows which PCs the RF uses, not which ones carry causal
   information about quality.
-- **Approximate memory measurements.** RSS is sampled before/after each step;
-  workers (forks) are measured separately and shared memory may be counted
-  more than once.
+- **RSS measured as a process-tree sum.** A background sampler reads the
+  resident memory of the R process and all its forked workers every second;
+  memory pages shared between processes (e.g. copy-on-write after a fork)
+  may be counted more than once.
 
 ::: {.callout-note icon=false}
 ## Comment

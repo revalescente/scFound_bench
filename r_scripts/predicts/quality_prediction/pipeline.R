@@ -53,21 +53,39 @@ set.seed(SEED)
 # Resource monitoring ---------------------------------------------------------
 
 resources <- data.table()
-ram_mib <- function() as.numeric(ps::ps_memory_info()[["rss"]]) / 1024^2
+steps_file <- file.path(RUN_DIR, "steps.tsv")
+mem_file <- file.path(RUN_DIR, "mem.tsv")
 monitor <- function(step, expr) {
-    gc(verbose = FALSE)
-    before <- ram_mib()
+    cat(paste(step, as.numeric(Sys.time()), "\n"), file = steps_file, append = TRUE)
     start <- proc.time()[["elapsed"]]
     result <- force(expr)
-    after <- ram_mib()
     resources <<- rbind(resources, data.table(
-        step = step, seconds = proc.time()[["elapsed"]] - start,
-        rss_before_mib = before, rss_after_mib = after,
-        rss_delta_mib = after - before
+        step = step, seconds = proc.time()[["elapsed"]] - start
     ))
-    fwrite(resources, file.path(RUN_DIR, "resources.csv"))
     result
 }
+sampler_code <- paste(
+    c(
+        sprintf("root <- %dL", Sys.getpid()),
+        sprintf("out <- %s", shQuote(mem_file)),
+        "self <- Sys.getpid()",
+        "repeat {",
+        "    ps <- read.table(text = system2('ps', c('-eo', 'pid=,ppid=,rss='), stdout = TRUE),",
+        "                     col.names = c('pid', 'ppid', 'rss'))",
+        "    if (!root %in% ps$pid) break",
+        "    kids <- split(ps$pid, ps$ppid)",
+        "    frontier <- root; total <- 0",
+        "    while (length(frontier)) {",
+        "        total <- total + sum(ps$rss[ps$pid %in% frontier & ps$pid != self])",
+        "        frontier <- unlist(kids[as.character(frontier)], use.names = FALSE)",
+        "    }",
+        "    cat(as.numeric(Sys.time()), total / 1024, '\\n', file = out, append = TRUE)",
+        "    Sys.sleep(1)",
+        "}"
+    ),
+    collapse = "\n"
+)
+sampler <- processx::process$new("Rscript", c("-e", sampler_code))
 
 # Load data and split --------------------------------------------------------
 
@@ -119,7 +137,7 @@ Preprocessing <- R6::R6Class(
                 id = id,
                 can_subset_cols = FALSE,
                 packages = c("Matrix", "scrapper", "scran",
-                             "scuttle", "data.table", "ps")
+                             "scuttle", "data.table")
             )
 
             private$method <- method
@@ -137,13 +155,8 @@ Preprocessing <- R6::R6Class(
         n_hvg = NULL, n_pc = NULL, threads = NULL,
         timing_dir = NULL, phase = NULL, normalize = NULL,
 
-        .rss = function() {
-            as.numeric(ps::ps_memory_info()[["rss"]]) / 1024^2
-        },
-
         .timed = function(step, expr) {
             start <- proc.time()[["elapsed"]]
-            before <- private$.rss()
             result <- force(expr)
 
             if (!is.null(private$timing_dir) && dir.exists(private$timing_dir)) {
@@ -157,9 +170,7 @@ Preprocessing <- R6::R6Class(
                         pid = Sys.getpid(),
                         phase = private$phase,
                         step = step,
-                        seconds = proc.time()[["elapsed"]] - start,
-                        rss_before_mib = before,
-                        rss_after_mib = private$.rss()
+                        seconds = proc.time()[["elapsed"]] - start
                     ),
                     path, append = exists, col.names = !exists
                 )
@@ -389,6 +400,16 @@ fwrite(predictions, file.path(RUN_DIR, "test_predictions.csv"))
 invisible(monitor("save_final_model", saveRDS(final_model, file.path(RUN_DIR, "final_model.rds"))))
 
 # Resources and reproducibility ---------------------------------------------
+
+sampler$kill()
+stamps <- fread(steps_file, col.names = c("step", "t"))
+mem <- fread(mem_file, col.names = c("t", "rss_mib"))
+mem[, step := stamps$step[pmax(1L, pmin(findInterval(t, stamps$t), nrow(stamps)))]]
+resources <- resources[
+    mem[, .(mem_peak_mib = max(rss_mib)), by = step],
+    on = "step"
+]
+fwrite(resources, file.path(RUN_DIR, "resources.csv"))
 
 objects <- list(
     sce = sce,
