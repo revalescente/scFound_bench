@@ -1,0 +1,31 @@
+r_scripts/predicts/quality_prediction/report_low_qc_BE1.qmd
+  s_4ccec5562da6b9::t_d0948316ac11b6 839,841
+  s_4ccec5562da6b9::t_b20afaa99565fa 854-855
+  s_4ccec5562da6b9::t_0e08525806aac8 919-922
+r_scripts/predicts/quality_prediction/pipeline.R
+  s_4ccec5562da6b9::t_b7d406f37ca2ec 406
+  s_4ccec5562da6b9::t_04af69a515e843 56
+  s_4ccec5562da6b9::t_7592b824dfcc72 83-85
+  s_4ccec5562da6b9::t_9e12621f759e9a 67-82
+  s_4ccec5562da6b9::t_3908aaddb34edb 404
+  s_4ccec5562da6b9::t_cfaa3128d42c7a 405,407-410
+  s_4ccec5562da6b9::t_270ec19d9cde62 57
+  s_4ccec5562da6b9::t_18d30eba743bce 86-88
+  s_4ccec5562da6b9::t_be77f4941b923e 411-413
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b454d96511c9554cefe6aaa04ebc14764fc9edd4",
+  "prompts": {},
+  "sessions": {
+    "s_4ccec5562da6b9": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_da09b0301ffe0Q2xS9S6agc8pc",
+        "model": "nw-full"
+      },
+      "human_author": "Riccardo Ceccaroni <riccardo.ceccaroni.95@gmail.com>"
+    }
+  }
+}
