@@ -6,8 +6,8 @@
 #SBATCH --cpus-per-task=10
 #SBATCH --mem=100G
 #SBATCH --array=0-29%4
-#SBATCH --output=/home/%u/scFound_bench/outputs/rscript_exec-%A_%a.out
-#SBATCH --error=/home/%u/scFound_bench/logs/rscript_exec-%A_%a.err
+#SBATCH --output=/home/vreffo/scFound_bench/outputs/rscript_exec-%A_%a.out
+#SBATCH --error=/home/vreffo/scFound_bench/logs/rscript_exec-%A_%a.err
 
 set -euo pipefail
 
@@ -21,17 +21,18 @@ USE_RANDOM=TRUE
 i=$SLURM_ARRAY_TASK_ID
 nC=${#CLASSIFIERS[@]}
 nD=${#DATASETS[@]}
+nS=${#SEEDS[@]}
 CLASSIFIER=${CLASSIFIERS[$(( i % nC ))]}
 DATASET=${DATASETS[$(( (i / nC) % nD ))]}
 SEED=${SEEDS[$(( i / (nC * nD) % nS ))]}
 
 echo "Job: ${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID} | Host: $(hostname) | Start: $(date)"
-echo "SCE=$SCE | dataset=$DATASET | classifier=$CLASSIFIER"
+echo "dataset=$DATASET | classifier=$CLASSIFIER | seed=$SEED"
 
 module purge
 module load micromamba/bioc-3.23
 
 Rscript /home/vreffo/scFound_bench/r_scripts/predicts/quality_prediction/pipeline.R \
-  "$SCE" "$DATASET" "$CLASSIFIER"
+  "$SCE" "$DATASET" "$CLASSIFIER" "$SEED" "$USE_RANDOM"
 
 echo "End: $(date)"
